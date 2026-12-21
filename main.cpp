@@ -25,6 +25,19 @@
 class TsQueue
 {
 public:
+    TsQueue(size_t n) {
+        for (size_t i = 0; i < n; i++) {
+            _threads.emplace_back(std::thread([&]{
+                repeatedly_consume();
+            }));
+        }
+    }
+    ~TsQueue() {
+        no_more_pushes();
+        for(auto& thread : _threads) {
+            thread.join();
+        }
+    }
     void push(std::function<void()> const& val) {
         {
             std::lock_guard<std::mutex> queue_lock{_queue_mutex};
@@ -38,10 +51,21 @@ public:
     template<typename F, typename... Args> //... before declares a pack
     auto submit(F&& f, Args&&... args) { //... after expands it
         using R = std::invoke_result_t<F, Args...>;
+
         std::shared_ptr<std::promise<R>> promise_ptr = std::make_shared<std::promise<R>>();
         std::future<R> future = promise_ptr -> get_future();
         push([func = f, ...arguments = std::forward<Args>(args), p = std::move(promise_ptr)](){
-            p->set_value(func(arguments...)); //its p->set_value and not like future.set_value because p is the writer
+            try{
+                if constexpr(std::is_void_v<R>) { //all types get deduced at compile time
+                    func(arguments...);
+                    p->set_value(); //void function still has promise and future, its useful because .get() will block until the task has finished
+                }
+                else{
+                    p->set_value(func(arguments...)); //its p->set_value and not like future.set_value because p is the writer
+                }
+            } catch(...) {
+                p->set_exception(std::current_exception());
+            }
         });
         return future;
     }
@@ -63,6 +87,8 @@ public:
         _queue.pop();
         queue_lock.unlock();
         task();
+
+        
         return true;
     }
     void repeatedly_consume() {
@@ -82,6 +108,7 @@ private:
     std::condition_variable _not_empty;
     bool _done = false;
     std::mutex _queue_mutex;
+    std::vector<std::thread> _threads;
 };
 
 
@@ -92,32 +119,16 @@ auto say = [](std::string s){std::cout << s << std::endl; };
 auto adder = [](int a, int b){ return a + b; };
 
 int main() {
-    TsQueue tsqueue;
+    TsQueue tsqueue(8);
+
     tsqueue.push([](){mult(1, 2); });
     tsqueue.push([](){say("hello"); });
-    tsqueue.consume();
-    tsqueue.consume();
-    tsqueue.consume();
-    
-    std::thread t([&]{
-        tsqueue.consume();
-    });
-    
     tsqueue.push([](){say("hello"); });
-
-    t.join();
 
     std::function<void()> f = [](){add(1, 2);}; //this works for copyable lambdas, but not non-copyable lambdas
     f();
 
     std::vector<std::future<uint64_t>> answers(1000);
-
-    std::vector<std::thread> threads;
-    for(int i = 0; i < 8; i++) {
-        threads.push_back(std::thread([&]{
-            tsqueue.repeatedly_consume();
-        }));
-    }
 
     for(uint64_t i = 0; i < 1000; i++) {
         std::shared_ptr<std::promise<uint64_t>> promise_ptr = std::make_shared<std::promise<uint64_t>>(); //make shared constructs in place on the heap
@@ -129,10 +140,12 @@ int main() {
         });
     }
 
-    auto f1 = tsqueue.submit(add, 1, 2);          // f1 is std::future<int>
+    auto f1 = tsqueue.submit(adder, 1, 2);          // f1 is std::future<int>
     auto f2 = tsqueue.submit([]{ return "hi"; }); // f2 is std::future<const char*>
     
     f1.get();
+
+    auto f3 = tsqueue.submit([]() -> int { throw std::runtime_error("throwing error in a task"); });
 
     std::cout << "kill the queue" << std::endl;
     tsqueue.no_more_pushes();
@@ -158,10 +171,5 @@ int main() {
     
     std::cout << "tot: "<< tot << std::endl;
 
-    for(int i = 0; i < 8; i++) {
-        std::cout << "join thread" << i << std::endl;
-        threads[i].join();
-    }
-
     return 0;
-}
+} //tsqueue destructor calling join on all the threads gets called
