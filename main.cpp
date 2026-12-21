@@ -7,6 +7,9 @@
 #include <iostream>
 #include <string>
 #include <thread>
+#include <future>
+#include <cassert>
+#include <stdexcept>
 
 //#template<typename T>
 
@@ -25,11 +28,24 @@ public:
     void push(std::function<void()> const& val) {
         {
             std::lock_guard<std::mutex> queue_lock{_queue_mutex};
+            if(_done) {
+                throw std::runtime_error("push called after queue _done set to true");
+            }
             _queue.push(val);
         }
         _not_empty.notify_one();
     }
-    void consume() {
+    template<typename F, typename... Args> //... before declares a pack
+    auto submit(F&& f, Args&&... args) { //... after expands it
+        using R = std::invoke_result_t<F, Args...>;
+        std::shared_ptr<std::promise<R>> promise_ptr = std::make_shared<std::promise<R>>();
+        std::future<R> future = promise_ptr -> get_future();
+        push([func = f, ...arguments = std::forward<Args>(args), p = std::move(promise_ptr)](){
+            p->set_value(func(arguments...)); //its p->set_value and not like future.set_value because p is the writer
+        });
+        return future;
+    }
+    bool consume() {
         std::function<void()> task;
     
         std::unique_lock<std::mutex> queue_lock{_queue_mutex};
@@ -39,21 +55,26 @@ public:
         a pattern where atomics do work are
         check(false) -> becomes true -> is guaranteed to have a next time so it will check(true)
         */
+
+
         _not_empty.wait(queue_lock, [&]{return (_queue.size() > 0 || _done); });
-        if(_queue.empty()) return;
+        if(_queue.empty()) return false;
         task = std::move(_queue.front());
         _queue.pop();
         queue_lock.unlock();
         task();
-        return;
+        return true;
     }
-    void repeatedly_consume() { //does not require lock because it changes an atomic
-        while(!_done) {
-            consume();
+    void repeatedly_consume() {
+        while(consume()) {
+
         }
     }
     void no_more_pushes() {
-        _done = true;
+        {
+            std::lock_guard<std::mutex> queue_lock(_queue_mutex);
+            _done = true;
+        }
         _not_empty.notify_all();
     }
 private:
@@ -68,9 +89,10 @@ auto add = [](int a, int b){ std::cout << a + b << std::endl; };
 auto mult = [](int a, int b){ std::cout << a * b << std::endl; };
 auto say = [](std::string s){std::cout << s << std::endl; };
 
+auto adder = [](int a, int b){ return a + b; };
+
 int main() {
     TsQueue tsqueue;
-    tsqueue.push([](){add(1, 2); });
     tsqueue.push([](){mult(1, 2); });
     tsqueue.push([](){say("hello"); });
     tsqueue.consume();
@@ -85,18 +107,61 @@ int main() {
 
     t.join();
 
-    std::function<void()> f = [](){add(1, 2);};
+    std::function<void()> f = [](){add(1, 2);}; //this works for copyable lambdas, but not non-copyable lambdas
     f();
+
+    std::vector<std::future<uint64_t>> answers(1000);
 
     std::vector<std::thread> threads;
     for(int i = 0; i < 8; i++) {
         threads.push_back(std::thread([&]{
-            while(true) {
-                tsqueue.consume();
-            }
+            tsqueue.repeatedly_consume();
         }));
     }
+
+    for(uint64_t i = 0; i < 1000; i++) {
+        std::shared_ptr<std::promise<uint64_t>> promise_ptr = std::make_shared<std::promise<uint64_t>>(); //make shared constructs in place on the heap
+        
+        answers[i] = promise_ptr->get_future(); //shares the shared struct
+        //the lambda needs to have a std::shared_pointer so it stays copyable so it can bind to std::function<void()>
+        tsqueue.push([p = std::move(promise_ptr), i]() { //lamdas are const functions by default, a const function promises not to modify any of the member variables 
+            p->set_value(i);
+        });
+    }
+
+    auto f1 = tsqueue.submit(add, 1, 2);          // f1 is std::future<int>
+    auto f2 = tsqueue.submit([]{ return "hi"; }); // f2 is std::future<const char*>
     
+    f1.get();
+
+    std::cout << "kill the queue" << std::endl;
+    tsqueue.no_more_pushes();
+
+    try {
+        std::shared_ptr<std::promise<uint64_t>> promise_ptr = std::make_shared<std::promise<uint64_t>>(); //make shared constructs in place on the heap
+        
+        std::future<uint64_t> future = promise_ptr->get_future(); //shares the shared struct
+        //the lambda needs to have a std::shared_pointer so it stays copyable so it can bind to std::function<void()>
+        tsqueue.push([p = std::move(promise_ptr)]() { //lamdas are const functions by default, a const function promises not to modify any of the member variables 
+            p->set_value(0);
+        });
+        //even though future falls out of scope, the promise calculation will still always run
+    }
+    catch (const std::exception& e) {
+        std::cout << "caught exception " << e.what() <<std::endl;
+    }
+
+    uint64_t tot = 0;
+    for(uint64_t i = 0; i < 1000; i++) {
+        tot += answers[i].get();
+    }
+    
+    std::cout << "tot: "<< tot << std::endl;
+
+    for(int i = 0; i < 8; i++) {
+        std::cout << "join thread" << i << std::endl;
+        threads[i].join();
+    }
 
     return 0;
 }
